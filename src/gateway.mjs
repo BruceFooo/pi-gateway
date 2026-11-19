@@ -6,7 +6,8 @@ import path from 'node:path';
 import { PiRpc } from './pi-rpc.mjs';
 import { RunQueue } from './scheduler.mjs';
 import { RingBuffer, PROTOCOL_VERSION, CLIENT_MSG, SERVER_MSG, GW_EVENT, parseJson } from './protocol.mjs';
-import { findConfirmMarker, findSessionMarker, findPageMarker, ignoredMarkerHint } from './markers.mjs';
+import { findConfirmMarker, findSessionMarker, findPageMarker, findPageLinks, normalizeLocalHtmlPath, ignoredMarkerHint } from './markers.mjs';
+// pickAutoPages 也在本文件里（不在 markers）：它是发布前的安全筛查，不是语法识别。
 import { STATE_DIR } from './paths.mjs';
 
 const ENTRY_SESSION_NAME = '手机控制台';
@@ -25,9 +26,56 @@ const ENTRY_BRIEF = [
 	'5. 本机生成或修改了 HTML 页面（例如 answer-me-with-html 生成的解释页）、需要手机打开时，在回复最后一行单独输出标记：',
 	'   [[PI_PAGE:<html 文件绝对路径>|页面标题]]。网关会把那个文件发到手机上（手机页面会出现「打开」按钮），你不需要自己架 HTTP 服务。',
 	'   只能发布本机自己生成的 HTML；第三方的 HTML 不要发布（同源执行脚本）。',
+	'   即使忘写这个标记，只要正文里出现了本机 .html 的绝对路径（[标题](file:///C:/…/a.html) 或裸路径都算），',
+	'   网关也会自动识别并发布（只发本轮内新建/修改过的文件，单轮最多 3 个），所以页面能不能到手机不取决于你用的是哪个 skill。',
 	'6. 讲解/记录这套标记协议时（写文档、教程、给用户的说明），绝不要原样写出标记本身——网关会把它当成真请求执行。',
 	'   要举例就换成非触发的写法（例如「PI_CONFIRM(问题|选项)」），或者放在代码块里：只有独占一行、且不在代码块/行内代码里的标记才会生效。',
 ].join('\n');
+
+/**
+ * 兜底自动发布的取舍（网关里 #autoPublishLinkedPages 用）：
+ * 只发本轮内新建/改过的 .html（完整页是同域带脚本打开的，不能拿陈年旧文件来发），单轮封顶 3 个。
+ * 导出是为了能离线测（scripts/verify-autopublish.mjs）——这三条是安全边界，只靠读代码守着轻易会被改漏。
+ * stat 由调用方注入：网关传 fs.statSync，测试可以用假 mtime。
+ * published（网关传 pages.list()）用来去重：同一个文件已经发过、而且之后没再改过，就不再发一轮
+ *（否则追问一句、同一页反复被引用，手机上就会多出一堆重复的页面卡片）。
+ */
+export function pickAutoPages(links, { stat, published, now = Date.now(), max = 3, freshMs = 24 * 3600_000 } = {}) {
+    const kept = [];
+    const skipped = [];
+    const done = new Map();
+    for (const p of published ?? []) {
+        const key = String(normalizeLocalHtmlPath(p?.source) ?? p?.source ?? '').toLowerCase();
+        if (key && typeof p?.at === 'number') done.set(key, p.at);
+    }
+    for (const hit of links ?? []) {
+        let st = null;
+        try {
+            st = stat ? stat(hit.path) : null;
+        } catch {
+            st = null;
+        }
+        if (!st) {
+            skipped.push({ path: hit.path, title: hit.title, reason: 'missing' });
+            continue;
+        }
+        if (now - (st.mtimeMs ?? 0) > freshMs) {
+            skipped.push({ path: hit.path, title: hit.title, reason: 'stale' });
+            continue;
+        }
+        const prev = done.get(String(hit.path).toLowerCase());
+        if (prev !== undefined && prev >= (st.mtimeMs ?? 0)) {
+            skipped.push({ path: hit.path, title: hit.title, reason: 'already' });
+            continue;
+        }
+        if (kept.length >= max) {
+            skipped.push({ path: hit.path, title: hit.title, reason: 'over-cap' });
+            continue;
+        }
+        kept.push(hit);
+    }
+    return { kept, skipped };
+}
 
 export class Gateway {
 	constructor({ config, log, sessions, notifier, mediaDir, pages, saveImage }) {
@@ -50,6 +98,9 @@ export class Gateway {
 		this.runState = 'idle'; // idle | running | waiting_approval
 		this.activeSession = null; // {id,file,name}
 		this.boundSessionFile = null;
+		// 手机或 agent 明确选定过的会话文件。入口绑定只跟 pi 自己引发的变化（上下文压缩 fork），
+		// 不跟这个：否则手机上「新建会话」之后，固定入口会在下一次任务结束时悄悄换成新会话。
+		this.chosenActiveFile = null;
 		this.bindingFile = path.join(STATE_DIR, 'binding.json');
 		this.queueFile = path.join(STATE_DIR, 'queue.json');
 
@@ -217,7 +268,7 @@ export class Gateway {
 				case CLIENT_MSG.PageList:
 					return this.#respond(conn, id, true, { pages: this.pages.list() });
 				case CLIENT_MSG.SessionList:
-					return this.#respond(conn, id, true, { bound: this.boundSessionId(), active: this.activeSession?.id ?? null, sessions: this.sessions.list().map((s) => ({ sessionId: s.sessionId, title: s.title, cwd: s.cwd, createdAt: s.createdAt, lastActiveAt: s.lastActiveAt ?? null, active: s.path === this.activeSession?.file, bound: s.path === this.boundSessionFile, parentSession: s.parentSession ?? null })) });
+					return this.#respond(conn, id, true, { bound: this.boundSessionId(), active: this.activeSession?.id ?? null, dirs: this.sessions.dirs(), sessions: this.sessions.list().map((s) => ({ sessionId: s.sessionId, title: s.title, cwd: s.cwd, createdAt: s.createdAt, lastActiveAt: s.lastActiveAt ?? null, active: s.path === this.activeSession?.file, bound: s.path === this.boundSessionFile, parentSession: s.parentSession ?? null })) });
 				case CLIENT_MSG.SessionTranscript: {
 					// before = 上一页返回的 cursor（字节偏移），带上它就往前翻一页；不传 = 最新一页
 					const before = Number(msg.before);
@@ -228,11 +279,13 @@ export class Gateway {
 				case CLIENT_MSG.SessionSwitch:
 					return this.#sessionSwitch(id, msg);
 				case CLIENT_MSG.SessionNew:
-					return this.#sessionNew(id);
+					return this.#sessionNew(id, msg);
 				case CLIENT_MSG.SessionRename:
 					return this.#sessionRename(id, msg);
 				case CLIENT_MSG.SessionFork:
 					return this.#sessionFork(id, msg);
+				case CLIENT_MSG.SessionSetEntry:
+					return this.#sessionSetEntry(id, msg);
 				case CLIENT_MSG.ModelList:
 					return this.#modelList(id);
 				case CLIENT_MSG.ModelSet:
@@ -411,22 +464,67 @@ export class Gateway {
 		const res = await pi.switchSession(found.path);
 		if (!res.success) return this.#respondById(id, false, null, res.error);
 		await this.#refreshActive();
+		this.#markChosenActive();
 		return this.#respondById(id, true, { session: this.#sessionView(), bound: this.boundSessionId(), active: this.activeSession?.id ?? null });
 	}
 
-	async #sessionNew(id) {
+	async #sessionNew(id, msg) {
 		const pi = this.pi;
 		if (!pi?.connected) return this.#respondById(id, false, null, 'pi 未运行');
-		const res = await pi.newSession();
-		if (!res.success) return this.#respondById(id, false, null, res.error);
+		const name = msg?.name === null || msg?.name === undefined ? '' : String(msg.name).trim().slice(0, 120);
+		// 可选 dir：在新会话里开哪个工作目录。pi 没有设 cwd 的 RPC，会话的 cwd 存在 header.cwd 里，
+		// 所以指定目录时先写一个空会话文件再 switch_session 过去（scripts/probe-newdir.mjs 实测可行）。
+		// 不传 dir 就跟以前一样走 pi 的 new_session（沿用 pi 自己的默认目录）。
+		const dir = msg?.dir === null || msg?.dir === undefined ? '' : String(msg.dir).trim();
+		let created = null;
+		let res;
+		if (dir) {
+			try {
+				created = this.sessions.createForCwd(dir);
+			} catch (err) {
+				return this.#respondById(id, false, null, err?.message ?? '按目录新建会话失败');
+			}
+			res = await pi.switchSession(created.path);
+			if (!res.success || res.data?.cancelled) {
+				// 切不外就把刚写的空文件删掉（它背在会话列表里会让手机看见一个开场对话）
+				try {
+					fs.rmSync(created.path, { force: true });
+				} catch {}
+				this.sessions.invalidate();
+				created = null;
+				return this.#respondById(id, false, null, res.error ?? (res.data?.cancelled ? '会话切换被扩展拦下（session_before_switch）' : '切到该目录失败'));
+			}
+		} else {
+			res = await pi.newSession();
+			if (!res.success) return this.#respondById(id, false, null, res.error);
+		}
 		await this.#refreshActive();
-		return this.#respondById(id, true, { session: this.#sessionView(), bound: this.boundSessionId(), active: this.activeSession?.id ?? null });
+		// 手机上填的新会话名要在这一步就落地。客户端是「先建会话、再补 session_rename」，
+		// 而那一次 rename 经常因为会话列表缓存或 active id 滞后报「找不到该会话」，名字就静默丢了
+		// （用户反馈：新建会话命名没生效，会话还是无命名）。
+		if (name) {
+			const named = await pi.setSessionName(name);
+			if (!named.success) this.log(`[session] 新会话命名失败：${named.error ?? '未知错误'}`);
+			else await this.#refreshActive();
+		}
+		this.#markChosenActive();
+		return this.#respondById(id, true, { session: this.#sessionView(), bound: this.boundSessionId(), active: this.activeSession?.id ?? null, name: this.activeSession?.name ?? null, cwd: this.activeSession?.cwd ?? null, atDir: created?.cwd ?? null });
 	}
 
 	async #sessionRename(id, msg) {
 		const sessionId = String(msg.sessionId ?? '');
 		const name = msg.name === null || msg.name === undefined ? null : String(msg.name).slice(0, 120);
+		// 会话列表是缓存的：刚建的会话可能还没进列表。先失效再找。
+		this.sessions.invalidate?.();
 		const found = this.sessions.findById(sessionId);
+		if (!found && this.activeSession?.id === sessionId) {
+			// 缓存里没有、但它确实是当前会话（例如手机上刚新建完还没落盘），就直接改当前会话的名字。
+			const res = await this.pi.setSessionName(name ?? '');
+			if (!res.success) return this.#respondById(id, false, null, res.error);
+			this.activeSession = { ...this.activeSession, name };
+			this.sessions.invalidate?.();
+			return this.#respondById(id, true, { name, session: this.#sessionView() });
+		}
 		if (!found) return this.#respondById(id, false, null, '找不到该会话');
 		if (this.activeSession?.id === sessionId) {
 			const res = await this.pi.setSessionName(name ?? '');
@@ -445,6 +543,32 @@ export class Gateway {
 		const res = msg.entryId ? await pi.fork(String(msg.entryId)) : await pi.clone();
 		if (!res.success) return this.#respondById(id, false, null, res.error);
 		await this.#refreshActive();
+		this.#markChosenActive();
+		return this.#respondById(id, true, { session: this.#sessionView(), bound: this.boundSessionId(), active: this.activeSession?.id ?? null });
+	}
+
+	/**
+	 * 把手机固定入口**显式**指到某个会话（手机端的「设为入口」）。
+	 * 以前只有 #followActiveSession 会挪它，于是新建会话就把入口换掉了；现在挪它必须明说。
+	 * {sessionId|null}：null / 省略 = 把当前活跃会话设为入口。
+	 */
+	async #sessionSetEntry(id, msg) {
+		const target = msg?.sessionId === null || msg?.sessionId === undefined || msg.sessionId === ''
+			? null
+			: String(msg.sessionId);
+		if (target === null) {
+			if (!this.activeSession?.file) return this.#respondById(id, false, null, '当前没有活跃会话，无法设为入口');
+			this.boundSessionFile = this.activeSession.file;
+		} else {
+			this.sessions.invalidate?.();
+			const found = this.sessions.findById(target);
+			if (!found) return this.#respondById(id, false, null, '找不到该会话');
+			this.boundSessionFile = found.path;
+		}
+		this.chosenActiveFile = null;
+		this.#saveBinding();
+		this.#emit(GW_EVENT.SessionChanged, { session: this.#sessionView(), bound: this.boundSessionId() });
+		this.log(`[binding] 入口会话已按手机指令设为 ${path.basename(this.boundSessionFile)}`);
 		return this.#respondById(id, true, { session: this.#sessionView(), bound: this.boundSessionId(), active: this.activeSession?.id ?? null });
 	}
 
@@ -566,6 +690,7 @@ export class Gateway {
 			case 'agent_settled':
 				this.#flushText(null, true);
 				this.#scanPageMarker();
+				this.#autoPublishLinkedPages();
 				this.#scanConfirmMarker();
 				this.runState = this.approvals.size ? 'waiting_approval' : 'idle';
 				this.#emit(GW_EVENT.AgentSettled, { aborted: !!rec.aborted, state: this.clientState() });
@@ -626,15 +751,39 @@ export class Gateway {
 			return;
 		}
 		if (hit.truncated) this.log('[pages] 标记缺收尾 ]]，已按行尾自动闭合');
+		this.#publishPage(hit.path, hit.title, '标记');
+	}
+
+	// 不依赖模型写标记的兜底：正文里引用了本机 .html 就发布。
+	// 2026-11-19 实录：answer-me-with-html 的 skill 更新后只教模型输出
+	// `[标题](file:///G:/…/news.html)`，[[PI_PAGE:…]] 一次没写，手机上就一个页面也没出现，
+	// 只剩一串裸文本。只要模型给了本机路径（链接或裸路径都算），这里就接管发布，
+	// 以后 skill 怎么写都不影响页面送达。
+	// 安全边：只发本轮内新建/改过的 .html（完整页是同域带脚本打开的，不能拿陈年旧文件来发），
+	// 单轮封顶 3 个，失败只记一行日志不推 notice（这是兜底，不是模型明写的指令）。
+	#autoPublishLinkedPages() {
+		const hits = findPageLinks(this.runText ?? '');
+		if (!hits.length) return;
+		const { kept, skipped } = pickAutoPages(hits, { stat: (p) => fs.statSync(p), published: this.pages.list() });
+		for (const hit of kept) this.#publishPage(hit.path, hit.title, '正文自动识别');
+		for (const s of skipped) {
+			if (s.reason === 'already') continue; // 同一页没改过就不重复推 page_ready，不用每行都记日志
+			const why = s.reason === 'missing' ? '不存在' : s.reason === 'stale' ? '超过 24h' : '超出单轮 3 个上限';
+			this.log(`[pages] 正文提到的本机页面${why}，未自动发布：${s.path}`);
+		}
+	}
+
+	// 发布 + 推 page_ready；kind 只用于日志里说明是哪条路径触发的。
+	#publishPage(srcPath, title, kind) {
 		let page;
 		try {
-			page = this.pages.publish(hit.path, hit.title);
+			page = this.pages.publish(srcPath, title);
 		} catch (err) {
-			this.log(`[pages] 发布失败：${err?.message}`);
-			this.#emit(GW_EVENT.Notice, { level: 'warn', text: `页面发布失败：${err?.message}` });
+			this.log(`[pages] 发布失败（${kind}）：${err?.message}`);
+			if (kind === '标记') this.#emit(GW_EVENT.Notice, { level: 'warn', text: `页面发布失败：${err?.message}` });
 			return;
 		}
-		this.log(`[pages] 已发布 ${page.name}（${(page.bytes / 1024).toFixed(0)}KB）<- ${page.source}`);
+		this.log(`[pages] 已发布（${kind}） ${page.name}（${(page.bytes / 1024).toFixed(0)}KB）<- ${page.source}`);
 		this.#emit(GW_EVENT.PageReady, page);
 	}
 
@@ -715,7 +864,10 @@ export class Gateway {
 		this.piInfo = { ...this.piInfo, connected: false, lastError: `pi 退出 code=${rec.code ?? rec.signal}` };
 		this.#emit(GW_EVENT.RpcState, { rpc: this.piStatus() });
 		this.#emit(GW_EVENT.Notice, { level: 'error', text: `pi 进程退出（code=${rec.code ?? rec.signal}），正在重启…` });
-		void this.#notify('pi 进程退出', `退出码 ${rec.code ?? rec.signal}，网关会尝试重启。`, { kind: 'pi_exit', throttleMs: 0 });
+		// throttleMs 之前是 0（= 不节流）：pi 一旦进入崩溃循环，这条企业微信每几秒打一次
+		// （实测一个上午刷了 477 条）。同类告警按 kind|title 节流，页面里的红字（上面那条
+		// Notice）仍然每轮都显示，所以只收紧微信这一路。
+		void this.#notify('pi 进程退出', `退出码 ${rec.code ?? rec.signal}，网关会尝试重启。`, { kind: 'pi_exit', throttleMs: 15 * 60_000 });
 		if (this.config.autoRestart !== false) {
 			this.piInfo.restarts++;
 			this.pi = null;
@@ -812,15 +964,29 @@ export class Gateway {
 	/**
 	 * 没有标记、但活跃会话已经不是入口会话（上下文压缩会 fork、扩展也可能自己换），就把绑定跟上去。
 	 * 不这么做，下次重启会 switchSession 回旧文件，同一段对话被勈成两半。
+	 *
+	 * 但手机上「新建会话 / 切到某个会话」之后活跃会话变了是**预期行为**，不是 fork：
+	 * 那种情况下跟上去，等于把手机固定入口悄悄换成刚建的会话（用户反馈就是这个）。所以手机或 agent
+	 * 明确选定过的会话不算跟随时机，只有会话文件自己变了（pi 压缩 fork）才跟。要换入口请用 session_set_entry。
 	 */
 	#followActiveSession() {
 		const file = this.activeSession?.file;
 		if (!file || !this.boundSessionFile) return;
 		if (path.resolve(file) === path.resolve(this.boundSessionFile)) return;
+		if (this.chosenActiveFile && path.resolve(file) === path.resolve(this.chosenActiveFile)) {
+			this.log(`[binding] 活跃会话是手机上选定的 ${path.basename(file)}，入口保持在 ${path.basename(this.boundSessionFile)}（要换入口用 session_set_entry）`);
+			return;
+		}
+		this.chosenActiveFile = null;
 		this.log(`[binding] 入口会话跟随活跃会话：${path.basename(this.boundSessionFile)} → ${path.basename(file)}`);
 		this.boundSessionFile = file;
 		this.#saveBinding();
 		this.#emit(GW_EVENT.SessionChanged, { session: this.#sessionView(), bound: this.boundSessionId() });
+	}
+
+	/** 手机或 agent 明确选定过当前活跃会话：入口绑定就停在那儿，别自动跟过去。 */
+	#markChosenActive() {
+		this.chosenActiveFile = this.activeSession?.file ?? null;
 	}
 
 	// ---------- 入口会话绑定 ----------

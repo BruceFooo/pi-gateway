@@ -96,6 +96,75 @@ export function findPageMarker(text) {
 	return { path: p, title: title || null, ignoredInline: false, ...(found.truncated ? { truncated: true } : {}) };
 }
 
+// ---------- 正文里的本机 HTML 页面引用（2026-11-19 新增）----------
+//
+// 为什么要有这一段：页面发布原先只认 [[PI_PAGE:…]] 标记，也就是**依赖模型记得写标记**。
+// 2026-11-19 实录：answer-me-with-html 这个 skill 更新后只教模型输出
+// `[标题](file:///G:/…/news.html)` 这种 markdown 链接，标记一次没写，于是手机上一个页面都没出现，
+// 正文里只剩一串裸的 file:// 文本。修复不能放在 skill 里（skill 还会再改），
+// 所以网关自己认：正文里出现本机 .html 路径就直接发布。
+//
+// 只认两种写法，都是本机绝对路径，避免误伤：
+//   1) markdown 链接  [标题](file:///C:/out/a.html) / [标题](C:\out\a.html)
+//   2) 裸路径        file:///C:/out/a.html、C:\out\a.html、C:/out/a.html
+// 故意**不**认 `/tmp/a.html` 这类 POSIX 相对根路径（本机不产生这种输出，且极易和 URL 路径混淆）。
+// 与标记一样：代码块（```/~~~）与行内代码里的示例不算，独占一行的 [[PI_…]] 标记行也不算
+// （那种由 findPageMarker 负责，两处都发会重复）。
+
+// 盘符形式必须真的以 `X:\` 或 `X:/` 开头，且前面不能是字母/数字/点：
+// 不加这个限定会在 `https://host/a.html` 里的 `s:` 上误命中，把远程 URL 当本机页发。
+// 前瞻里的斜杠在正则字面量里必须转义（`(?!\/)`），否则字面量会被那个 `/` 提前终结。
+const MD_PAGE_LINK = /\[([^\]\n]{1,80})\]\(\s*(file:\/\/\/[^)|\s]*?\.html?|(?<![\w.])[A-Za-z]:[\\/](?!\/)[^)|\s]*?\.html?)\s*\)/gi;
+const BARE_PAGE = /(?:file:\/\/\/(?:[A-Za-z]:)?[^\s<>"'`|()\[\],，。；]*?\.html?|(?<![\w.])[A-Za-z]:[\\/](?!\/)[^\s<>"'`|()\[\],，。；]*?\.html?)/gi;
+
+/** file:///C:/a/b.html、C:\a\b.html、/C:/a/b.html -> 统一的 C:/a/b.html；认不出来返回 null。 */
+export function normalizeLocalHtmlPath(p) {
+	let s = String(p ?? '').trim().replace(/[.,;:!?，。；：！？、）》”」]+$/, '');
+	if (/^file:\/\/\//i.test(s)) s = s.slice('file://'.length);
+	if (/^\/([A-Za-z]:)/.test(s)) s = s.slice(1);
+	if (!/^[A-Za-z]:[\\/]/.test(s)) return null;
+	if (!/\.html?$/i.test(s)) return null;
+	return s.replace(/[\\]+/g, '/');
+}
+
+/**
+ * 找出正文里引用的本机 HTML 页面 -> [{path, title}]（按出现顺序，去重）。
+ * title 取 markdown 链接的文字；裸路径没有文字，留 null（发布时回落页面 <title>）。
+ * 数量不在此限制，由调用方封顶。
+ */
+export function findPageLinks(text) {
+	const lines = String(text ?? '').split(/\r?\n/);
+	const seen = new Set();
+	const out = [];
+	let inFence = false;
+	for (const rawLine of lines) {
+		if (FENCE.test(rawLine)) {
+			inFence = !inFence;
+			continue;
+		}
+		if (inFence) continue;
+		// 剥掉行内代码：讲协议时写的 `file:///C:/out/a.html` 示例不该被发布。
+		let line = rawLine.replace(INLINE_CODE, ' ').trim().replace(/^(?:>\s*)+/, '');
+		while (/^(?:[-*+]|\d+[.)])\s+/.test(line)) line = line.replace(/^(?:[-*+]|\d+[.)])\s+/, '').trim();
+		// 独占一行的协议标记交给 findPageMarker，别在这里再发一遍。
+		if (/^\[\[PI_/.test(line)) continue;
+		for (const m of line.matchAll(MD_PAGE_LINK)) {
+			const p = normalizeLocalHtmlPath(m[2]);
+			if (!p || seen.has(p.toLowerCase())) continue;
+			seen.add(p.toLowerCase());
+			out.push({ path: p, title: (m[1] ?? '').trim() || null });
+		}
+		const rest = line.replace(MD_PAGE_LINK, ' ');
+		for (const m of rest.matchAll(BARE_PAGE)) {
+			const p = normalizeLocalHtmlPath(m[0]);
+			if (!p || seen.has(p.toLowerCase())) continue;
+			seen.add(p.toLowerCase());
+			out.push({ path: p, title: null });
+		}
+	}
+	return out;
+}
+
 /** 正文里出现过标记字样但没被采纳，返回一行可读日志；否则 null。 */
 export function ignoredMarkerHint(text, name) {
 	const t = String(text ?? '');

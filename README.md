@@ -17,7 +17,7 @@ src/gateway.mjs     WebSocket 协议、会话/队列/确认/图片/通知编排
 src/scheduler.mjs   队列 + 定时任务（tick/minRunMs/hardTimeoutMs、cronPatch）
 src/server.mjs      HTTP：/healthz、/pi/media、图片上传、企业微信通知推送
 src/pi-rpc.mjs      本机 pi 子进程（--mode rpc）客户端，断线自动重启
-src/session.mjs     会话列表/改名/绑定入口会话（读 pi 的 sessions/*.jsonl）
+src/session.mjs     会话列表/改名/绑定入口会话/按指定目录新建会话（读 pi 的 sessions/*.jsonl）
 src/protocol.mjs    消息名与字段约定
 src/paths.mjs       包根路径、state/、media/
 config/config.json  端口、token、超时、通知等（见下）
@@ -119,6 +119,18 @@ node scripts/deploy-config.mjs --get server.nginxVhost   # 读单个键
   所以「一轮结束」只能靠时序判定。
 - 图片：`POST /pi/media`（multipart，带 token）→ `chat_send{images:[...]}`；
   回程 `user_message` 带附件 url，可在 `/pi/media/<file>` 取回。
+- 会话类指令：`session_list`（回 `sessions[]` + `dirs[]`）、`session_switch{sessionId|null}`、
+  `session_new{name?,dir?}`、`session_rename{sessionId,name}`、`session_fork{entryId?}`、
+  `session_transcript{sessionId,before?}`、`session_set_entry{sessionId?}`。
+- **入口会话不再自动跟随**（以前手机上新建/切一个会话，固定入口就被拐走了）。
+  要换入口只能显式 `session_set_entry{sessionId|null}`（null/省略 = 当前活跃会话）；`session_new` 也不动入口。
+  手机上明确选定过的会话不算跟随时机，只有会话文件自己被换（pi 压缩 fork）才跟。
+- **新建会话可以指定工作目录**：`session_new{dir:"G:/code/..."}`。pi RPC 没有 cwd 这个概念
+  （`new_session` 只有 `parentSession`），网关的作法是：先编一个只含文件头的 `.jsonl`
+  （`{"type":"session","version":3,"id":<uuid>,"timestamp":...,"cwd":<目标目录>}`，Windows 上 cwd 用反斜杠），
+  再 `switch_session` 到它 —— pi 读文件头的 cwd 重建服务，实测 RPC `bash pwd` 就落在该目录（`scripts/probe-newdir.mjs`）。
+  目录下拉框的数据源是 `session_list.dirs`（按已有会话文件头的 cwd 去重、按最近活动排序），所以不依赖目录名编码规则；
+  只有目标目录从未开过会话时才走 `SessionStore.encodeCwd` 新建子目录。
 
 ## 危险操作确认（标记协议）
 
@@ -169,11 +181,29 @@ pi 1.5.2 没有原生「危险命令审批」，所以约定由模型在回复�
 - 标题优先级：标记里写的 > 页面自己的 `<title>` > 文件名。
 - 发布失败只写日志 + 一条 `notice`（`[pages] 发布失败：文件不存在：…`），不影响本轮回答。
 
+### 正文里的本机路径也算（2026-11-19，为了不再被 skill 更新静打掉）
+
+上面那一套之所以会“修好了又坏”：页面能不能到手机，原本**完全取决于模型有没有写那个标记**，而标记写法写在 skill 里。
+11-19 更新过的 `answer-me-with-html` 只让模型回 `[标题](file:///…/news.html)`，标记一次都没写过 ⇒ 手机上又是一行裸文本（用户问「是不是 skill 更新影响的」，就是这条）。
+同时手机端 `admin/tools/mdLite.ts` 只把 `http(s)` 链接变成 `<a>`，所以 `file://` 这种链接连括号都原样显示。两处都不应该依赖提示词，所以各加了一层与 skill 无关的处理：
+
+- **网关认正文**：`findPageLinks(text)`（`src/markers.mjs`）认本机 `.html` 绝对路径 —— `[标题](file:///C:/…)`、`[标题](C:\…)`、裸 `file:///…`、裸 `C:\…` 都算，链接文字就是页面标题。规则与其它标记一致：围栏 / 行内代码里的不算，列表项前缀会被剥掉，`[[PI_…]]` 那一行仍归 `findPageMarker` 管（不会重复发）。
+- **发不发由 `pickAutoPages()` 决定**（`src/gateway.mjs:34`，导出是为了离线测）：文件必须存在（`missing`）；`mtime` 必须在 24h 内（`stale` —— 否则就是把三个月前的旧页推上手机）；单轮最多 3 个（`over-cap`，多的只记日志）；已经发过且之后没改过就不重发（`already` —— 否则追问一句就多出一堆重复卡片，“发过之后又改过”仍会重发新版）。发不上只写日志，不发 notice。
+- **为什么敢自动发**：只有本轮新建 / 改过的 `.html` 会被推，而同源页能读令牌 —— 时间窗 + 单轮上限就是那道边界，放宽前先想想 11-16 那节里的同源风隙。
+- **手机端两处**（另一个仓库 `ui/task_manage`）：`admin/tools/mdLite.ts` 对非 `http(s)` 的 `[文字](路径)` 现在**只留文字**（手机打不开 `file://`，但绝不能把一行方括号加路径留在屏上）；`admin/tools/localHtml.ts` + `PiConsole.vue` 的 `pageOf()` 用同一套路径识别，把网关已发布的页嵌到那一行下面，所以模型不写标记也有卡片。
+- **三份路径规则必须同步**：`src/markers.mjs`（网关）、`admin/tools/localHtml.ts`（手机，故意不用后寻 `(?<!…)` 以免构建目标不支持）；测试分别在 `scripts/verify-markers.mjs` + `scripts/verify-autopublish.mjs` 和 `ui/task_manage/scripts/test-localHtml.mjs`。网关侧改动要 `pwsh scripts/restart-service.ps1`（提权，会掉当时那个手机会话），前端改动要重新发布 taskui。
+
 ## 会话
 
 入口会话（标题「手机控制台」）与网关绑定，重启后按标题补绑。
 改名有两条路径，两处都要读：pi RPC `set_session_name` 追加带 `timestamp` 的 `session_info`（通常在文件末尾），
 网关 `#renameInFile` 改首行 `header.name` + `header.renamedAt`；`#readMeta` 按时间戳取最新的一次。
+
+新建会话的名字以前是“建完再补一次 rename”，那次补 rename 经常因为列表缓存没失效而静默失败（手机上看到的还是「无命名」），
+现在 `session_new{name}` 直接带着名字走，回执里把 `name`/`cwd`/`atDir` 一起返。
+
+带目录新建的会话文件是网关自己写的（`SessionStore.createForCwd`）；目标目录不存在时回 `目录不存在：<path>`
+（`err.code='no-such-dir'`），切换被扩展 `session_before_switch` 取消时会删掉刚才那个文件再报错，不会留下半截会话。
 
 ## 自测脚本
 
@@ -187,10 +217,14 @@ pi 1.5.2 没有原生「危险命令审批」，所以约定由模型在回复�
 | `verify-rename.mjs` | `session_rename` → 列表里读到新名（pi 追加 `session_info`，按时间戳取最新） | PASS（改名→改回，往返通过） |
 | `verify-notify.mjs` | 通知器真发一次（会真发企业微信，慎用） | sent=1 → `opsUser` |
 | `probe-longrun.mjs` | 长任务告警 | 见 logs/probe.out |
-| `verify-markers.mjs` | 标记匹配规则：文档示例（行内代码/围栏）不触发、真标记独占一行才触发、缺 `]]` 的自动闭合兜底（纯离线，不连活体网关） | PASS 25/25（含 `PI_PAGE` 11 条） |
+| `verify-markers.mjs` | 标记匹配规则：文档示例（行内代码/围栏）不触发、真标记独占一行才触发、缺 `]]` 的自动闭合兜底；另有 `findPageLinks` 九条（file:// 链接 / 裸路径 / 去重 / 围栏与行内代码不认领 / 标记行不重复认领 / 远程与 POSIX 路径不算 / `normalizeLocalHtmlPath` 边界）（纯离线，不连活体网关） | PASS 36/36 |
+| `verify-autopublish.mjs` | 正文路径自动发布的安全边：incident 那一行能认出（标题取链接文字）、裸路径、mtime>24h → `stale`、文件不存在 → `missing`、4 个只发 3 个（`over-cap`）、远程 URL / 已发布页 URL / 非 html 不产生候选、围栏与行内代码不触发、发过又没改过 → `already`、发过之后又改过 → 重发新版（纯离线：真临时文件 + 注入 `stat`） | **PASS 11/11** |
 | `verify-transcript-paging.mjs` | 历史分页：逐页翻 == 一次读全量、页边界不拆条目、字节游标不重叠、CJK 字节偏移、超长单行不致空转（纯离线造会话文件） | PASS（会话 A 11 页 42 行 + 会话 B 超长条目） |
 | `verify-pages.mjs` | 页面发布：同名重发不堆 URL、不同目录不互顶、`..`/非 `.html` 拒绝、索引跨重启保留标题、只删过期页、大小上限报错文案、内联预览去脚本（script/stylesheet preload/`on*`/`meta refresh` 剔干但 `<style>`/内联 SVG/data-URI 图/正文里的 `on=` 文本保留）（纯离线） | PASS 36/36 |
 | `verify-boot-notify.mjs` | 启动通知状态机：首次启动发、计划内重启（记号在新鲜窗口内）不发、崩溃循环 10 分钟内只发 3 次、`markCleanExit` 后下次静默（纯离线，不起真网关） | PASS（4 场景） |
+| `verify-newdir-store.mjs` | 带目录新建会话的存储层：`createForCwd` 写文件头/挑子目录、`dirs()` 去重与计数、不存在的目录与传文件被拒、`encodeCwd` 与磁盘上真实文件夹对得上（纯离线，用临时 sessions 根） | PASS 13/13（编码对到 18/18 个已有会话） |
+| `probe-newdir.mjs` | “能不能在指定目录开新会话”这个结论本身：手写文件头 + `switch_session` 后 pi 的 `bash pwd` 落在目标目录 | PASS（目录名编码 6/6 与磁盘一致） |
+| `verify-newdir.mjs` | 端到端：`session_new{dir}` → 活跃会话 cwd 就是目标、入口不动、`session_set_entry` 换了能换回、切回原会话 | 未跑（要网关先载新代码，重启会掉手机连接） |
 
 跑之前记得 `PI_NOTIFY_CENTER_URL=http://127.0.0.1:33399` + 起 stub，否则会打到生产 center。
 

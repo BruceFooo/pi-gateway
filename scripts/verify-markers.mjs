@@ -5,7 +5,7 @@
  * 被当成真标记执行，弹出「问题」确认卡并新开了会话。
  * 用法：node scripts/verify-markers.mjs
  */
-import { findConfirmMarker, findSessionMarker, findPageMarker, ignoredMarkerHint } from '../src/markers.mjs';
+import { findConfirmMarker, findSessionMarker, findPageMarker, findPageLinks, normalizeLocalHtmlPath, ignoredMarkerHint } from '../src/markers.mjs';
 
 let n = 0, bad = 0;
 const check = (ok, label, extra = '') => { n++; console.log(`${ok ? 'PASS' : 'FAIL'}  ${label}${extra ? '  :: ' + extra : ''}`); if (!ok) bad++; };
@@ -71,6 +71,24 @@ check(findSessionMarker('[[PI_SESSION:new') === 'new', 'PI_SESSION 缺 ]] 也生
 check(findPageMarker('示例：`[[PI_PAGE:C:/a.html`')?.path == null, '行内代码里缺 ]] 仍不发布');
 check(findPageMarker('看 [[PI_PAGE:C:/a.html 这个链接')?.path == null, '缺 ]] 但混在句子里仍不发布');
 check(findPageMarker('[[PI_PAGE:')?.path == null, '缺 ]] 且 payload 为空不发布');
+
+// 10) 正文里的本机 HTML 引用（不依赖模型写标记；skill 更新换了写法也不能碎）
+const links = (t) => findPageLinks(t);
+check(eq(links('页面写好了：[2026-11-19 新闻速览](file:///G:/code/logs/news-2026-11-19.html) — 看看')[0],
+	{ path: 'G:/code/logs/news-2026-11-19.html', title: '2026-11-19 新闻速览' }),
+	'markdown 链接里的 file:// 页被认领（标题取链接文字）', JSON.stringify(links('页面写好了：[2026-11-19 新闻速览](file:///G:/code/logs/news-2026-11-19.html) — 看看')));
+check(eq(links('详见 [排期](C:\\out\\plan.html)')[0], { path: 'C:/out/plan.html', title: '排期' }), '反斜杠盘符路径也能认');
+check(eq(links('裸路径 file:///C:/out/a.html 结尾')[0], { path: 'C:/out/a.html', title: null }), '裸 file:// 路径也认，无标题');
+check(links('[a](file:///C:/out/a.html) 和 C:\\out\\a.html 和 [b](file:///C:/out/b.html)').length === 2, '同一页两种写法只算一个');
+check(links('```\n[例子](file:///C:/fenced/a.html)\nC:\\fenced\\b.html\n```').length === 0, '围栏代码块里的页面不自动发布');
+check(links('文档里举例 `[title](file:///C:/doc/a.html)`').length === 0, '行内代码里的示例不自动发布');
+check(links('先写正文\n[[PI_PAGE:C:/out/marker.html|标记页]]').length === 0, '独占一行的 PI_PAGE 行不在这里重复发');
+check(links('不是页面：https://example.com/a.html 和 /tmp/rel/a.html 和 C:\\no\\x.txt').length === 0, '远程 .html / POSIX 路径 / 非 html 全部忽略');
+check(links('[已发布的页](https://ui.example.com/pi/pages/news-a1b2c3d4.html)').length === 0, '手机已发布页的 URL 不会被再发一遍（https: 里的 s: 不能误判为盘符）');
+check(links('- 列表项里 [排期](file:///C:/out/plan.html)\n> 引用里 [q](file:///C:/out/q.html)').length === 2, '列表/引用前缀不影响识别');
+check(eq(normalizeLocalHtmlPath('file:///G:/a/b.html'), 'G:/a/b.html') && eq(normalizeLocalHtmlPath('C:\\a\\b.htm'), 'C:/a/b.htm')
+	&& normalizeLocalHtmlPath('/tmp/a.html') === null && normalizeLocalHtmlPath('https://e.com/a.html') === null
+	&& normalizeLocalHtmlPath('C:/out/a.html。') === 'C:/out/a.html', 'normalizeLocalHtmlPath 只认本机绝对路径（末尾中文句号会被剔掉）');
 
 console.log(`\n${n - bad}/${n} 通过`);
 process.exitCode = bad ? 1 : 0;
