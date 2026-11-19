@@ -22,6 +22,9 @@ export const CLIENT_MSG = {
 	SessionTranscript: 'session_transcript', // {sessionId, before?} → {session, lines, truncatedBefore, cursor, hasMore}；before=上一页的 cursor（字节偏移）往前翻
 	SessionRename: 'session_rename', // {sessionId, name|null}
 	SessionFork: 'session_fork', // {entryId?}
+	// 把手机固定入口**显式**指到某个会话：{sessionId|null（null/省略 = 当前活跃会话）}。
+	// 需要它是因为 #followActiveSession 不再跟着手机上刚新建/刚选的会话走，换入口必须明说。
+	SessionSetEntry: 'session_set_entry', // {sessionId?}
 	ModelList: 'model_list',
 	ModelSet: 'model_set', // {provider, modelId}
 	ThinkingSet: 'thinking_set', // {level}

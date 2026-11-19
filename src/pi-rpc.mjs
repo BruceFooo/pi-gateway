@@ -246,7 +246,9 @@ export class PiRpc {
 	}
 
 	bash(command, timeoutMs = 60_000) {
-		return this.request('bash', {}, timeoutMs + 5_000).then((res) => res);
+		// 以前这里把 command 弄丢了（发的是空 body），pi 永远收不到命令。
+		// RPC bash 的体是 {type:'bash', command}，回 data.output/exitCode。
+		return this.request('bash', { command: String(command ?? '') }, timeoutMs + 5_000).then((res) => res);
 	}
 
 	/** 回应 Pi 发来的扩展 UI 请求（审批/提问）。id 复用请求里的 id，不产生普通响应。 */

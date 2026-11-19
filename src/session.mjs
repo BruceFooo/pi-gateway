@@ -2,6 +2,7 @@
 // pi 的会话是磁盘上的 JSONL 入口树：~/.pi/agent/sessions/<cwd 转写>/<ISO时间>_<sessionId>.jsonl
 // 第 1 行是 header，其余是条目（type:message 里带 message.role）。pi 没有 list_sessions RPC，所以自己扫。
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 
@@ -67,6 +68,79 @@ export class SessionStore {
 
 	pathOf(sessionId) {
 		return this.findById(sessionId)?.path ?? null;
+	}
+
+	/**
+	 * 历史用过的会话目录（取自会话 header.cwd），按最近使用倒序。
+	 * 手机端「新建会话选目录」的下拉框吃这个，默认值 = 当前会话的 cwd。
+	 */
+	dirs() {
+		const byCwd = new Map();
+		for (const s of this.list()) {
+			const cwd = String(s.cwd ?? '').trim();
+			if (!cwd) continue;
+			const at = String(s.lastActiveAt ?? s.createdAt ?? '');
+			const prev = byCwd.get(cwd);
+			if (!prev) byCwd.set(cwd, { cwd, sessions: 1, lastActiveAt: at });
+			else {
+				prev.sessions += 1;
+				if (at > prev.lastActiveAt) prev.lastActiveAt = at;
+			}
+		}
+		return [...byCwd.values()].sort((a, b) => (a.lastActiveAt < b.lastActiveAt ? 1 : -1));
+	}
+
+	/** pi 的会话目录名编码：把 : \ / 全换成 -，两头各补一个 --（拿磁盘上 6 个已有目录对过，0 不符） */
+	static encodeCwd(cwd) {
+		let p = String(cwd).replace(/[\\/]+$/, '');
+		if (process.platform !== 'win32') p = p.replace(/^\/+/, '');
+		return `--${p.replace(/[:/\\]/g, '-')}--`;
+	}
+
+	/**
+	 * 在指定工作目录里开一个空会话：写一个只有 header 的 .jsonl，由调用方去 switch_session。
+	 * Why: pi 没有“设工作目录”的 RPC（rpc-commands.md 里没 chdir），会话的 cwd 只存header.cwd，
+	 * switch_session 会按 header.cwd 重建服务 —— 实测切过去后 RPC bash 的 pwd 就是目标目录。
+	 * 子目录优先复用磁盘上已有的（按 header.cwd 认出，不依赖编码规则），认不出才按 encodeCwd 新建。
+	 * @returns {{path:string, sessionId:string, cwd:string, folder:string}}
+	 */
+	createForCwd(rawCwd) {
+		const resolved = path.resolve(String(rawCwd ?? '').trim());
+		if (!fs.existsSync(resolved) || !fs.statSync(resolved).isDirectory()) {
+			const err = new Error(`目录不存在：${resolved}`);
+			err.code = 'no-such-dir';
+			throw err;
+		}
+		let folder = null;
+		try {
+			for (const entry of fs.readdirSync(this.dir, { withFileTypes: true })) {
+				if (!entry.isDirectory()) continue;
+				const dirPath = path.join(this.dir, entry.name);
+				const names = fs.readdirSync(dirPath).filter((n) => n.endsWith('.jsonl')).sort();
+				for (const name of names.slice(-3).reverse()) {
+					const meta = this.#readMeta(path.join(dirPath, name), name);
+					if (meta?.cwd && path.resolve(meta.cwd) === resolved) {
+						folder = dirPath;
+						break;
+					}
+				}
+				if (folder) break;
+			}
+		} catch (err) {
+			this.log(`[sessions] 扫会话子目录失败：${err?.message}`);
+		}
+		if (!folder) {
+			folder = path.join(this.dir, SessionStore.encodeCwd(resolved));
+			fs.mkdirSync(folder, { recursive: true });
+		}
+		const now = new Date();
+		const sessionId = crypto.randomUUID();
+		const stamp = now.toISOString().replace(/[:.]/g, '-');
+		const full = path.join(folder, `${stamp}_${sessionId}.jsonl`);
+		const cwdField = process.platform === 'win32' ? resolved.replace(/\//g, '\\') : resolved;
+		fs.writeFileSync(full, `${JSON.stringify({ type: 'session', version: 3, id: sessionId, timestamp: now.toISOString(), cwd: cwdField })}\n`);
+		this.invalidate();
+		return { path: full, sessionId, cwd: cwdField, folder };
 	}
 
 	#readMeta(full, name) {
