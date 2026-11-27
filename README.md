@@ -9,6 +9,61 @@
   <云端服务器> nginx → frp 隧道（remotePort 33336）→ 本机 Windows 服务 `pi-gateway`。
   文字/图片/确认卡/企业微信推送均已实测通过（见「上线与回滚」）。
 
+## 数据流总览
+
+```mermaid
+flowchart TB
+    subgraph MOBILE["手机端"]
+        PHONE["手机浏览器<br/>distrisched admin → #/pi<br/>（文字/图片、确认卡、队列/定时、会话管理）"]
+        WX["企业微信<br/>（textcard 通知 / 确认提醒）"]
+    end
+
+    subgraph CLOUD["云端服务器"]
+        NGINX["nginx :443<br/>location ^~ /pi/ → 127.0.0.1:33336"]
+        FRPS["frps（remotePort 33336）"]
+        CENTER["task_center<br/>POST /ui/api/pi/notify"]
+        NGINX --- FRPS
+    end
+
+    subgraph LOCAL["本机 Windows"]
+        FRPC["frpc 隧道"]
+        subgraph GW["pi-gateway 服务（127.0.0.1:33336）"]
+            WS["gateway.mjs + ws.mjs<br/>WS 编排：会话/队列/确认/图片/通知"]
+            HTTP["server.mjs<br/>/healthz · /pi/media · /pi/pages"]
+            SCHED["scheduler.mjs<br/>队列 + 定时任务 → state/queue.json"]
+            SESS["session.mjs<br/>读写 pi 的 sessions/*.jsonl"]
+            PAGES["pages.mjs<br/>发布 pages/ · stripForInline 去脚本"]
+            NOTIFY["notify.mjs<br/>企业微信推送（X-Pi-Token）"]
+            RPC["pi-rpc.mjs<br/>子进程管理 · 断线自动重启"]
+        end
+        PI["pi --mode rpc 子进程<br/>（每会话一个，JSONL stdin/stdout）"]
+        MEDIA[("media/<br/>手机图片")]
+        PGDIR[("pages/<br/>已发布 HTML 页")]
+    end
+
+    PHONE -- "WSS /pi/ws?token=…<br/>chat_send / 确认 / 排队 / 会话指令" --> NGINX
+    PHONE -- "POST /pi/media（multipart，带 token）" --> NGINX
+    NGINX --> FRPS --> FRPC
+    FRPC --> WS
+    FRPC --> HTTP
+    HTTP --> MEDIA
+    HTTP --> PGDIR
+    WS --> SCHED
+    WS --> SESS
+    WS --> PAGES --> PGDIR
+    WS --> NOTIFY
+    NOTIFY -- "HTTPS" --> CENTER --> WX
+    WS -- "命令（JSONL stdin）" --> RPC
+    RPC -- "事件/回答（JSONL stdout）" --> WS
+    RPC <--> PI
+    WS -- "事件流 user_message / agent_* / page_ready / queue / 确认卡" --> PHONE
+    HTTP -- "GET /pi/pages/…?token（iframe 内嵌）" --> PHONE
+    HTTP -- "GET /pi/media/<file>" --> PHONE
+```
+
+- 正向：手机 → nginx/frp → 网关 → `pi` 子进程；反向：事件流原路回手机，通知走 task_center → 企业微信。
+- 页面双通道：`[[PI_PAGE:…]]` / 正文本机 `.html` 路径 → `pages/` 发布 → `page_ready{url}` → 手机 iframe；`[[PI_CONFIRM:…]]` 命中 → 确认卡（手机 + 企业微信）→ `approval_resolve` 回答排新任务。
+
 ## 目录
 
 ```
