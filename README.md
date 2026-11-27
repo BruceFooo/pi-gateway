@@ -187,6 +187,33 @@ node scripts/deploy-config.mjs --get server.nginxVhost   # 读单个键
   目录下拉框的数据源是 `session_list.dirs`（按已有会话文件头的 cwd 去重、按最近活动排序），所以不依赖目录名编码规则；
   只有目标目录从未开过会话时才走 `SessionStore.encodeCwd` 新建子目录。
 
+## 任务生命周期（状态机）
+
+```mermaid
+stateDiagram-v2
+    direction LR
+    state "排队（state/queue.json）" as Q
+    state "执行中（pi run）" as R
+    state "原生审批（阻塞）" as A
+    state "完成" as D
+    state "确认卡（不阻塞）" as C
+    [*] --> Q : chat_send / cron 到点 / 确认回答<br/>queue_changed 推送
+    Q --> R : 网关空闲（isBusy=false）即出队<br/>hardTimeoutMs 强制收尾
+    Q --> [*] : queue_remove
+    R --> R : PI_PAGE 标记 / 正文本机 html 路径<br/>→ pages/ 发布 + page_ready
+    R --> A : pi 扩展 approval_request<br/>runState=waiting_approval
+    A --> R : approval_resolve
+    R --> [*] : error / timeout（hardTimeoutMs）
+    R --> D : agent_settled + pi 空闲<br/>（minRunMs 防上一轮误判）
+    D --> [*] : done
+    D --> C : 末行 PI_CONFIRM 标记<br/>→ 手机 + 企业微信（15 分钟超时）
+    C --> Q : 回答自动排一轮新任务
+    C --> [*] : 超时按取消处理
+```
+
+两种确认要分清：**原生审批**（pi 扩展的 `approval_request`）阻塞队列、进 `approvals`；
+**标记确认**（`[[PI_CONFIRM:…]]`）在回答结束后才出现，不阻塞，回答会排一轮新任务。
+
 ## 危险操作确认（标记协议）
 
 pi 1.5.2 没有原生「危险命令审批」，所以约定由模型在回复末行输出：
